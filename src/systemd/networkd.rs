@@ -72,7 +72,7 @@ pub fn networkd_wait_online_timeout() -> Result<Option<Duration>> {
        we expect systemd-networkd-wait-online.service file to be present.
        we expect the following entries:
            - EnvironmentFile=-/etc/omnect/systemd-networkd-wait-online.env
-           - ExecStart= ... --timeout=${OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS:-300}
+           - ExecStart= ... --timeout=${OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS:-<DEFAULT_WAIT_ONLINE_TIMEOUT>}
     */
     let service_file_path = &service_file_path!();
     let env_file_path = &env_file_path!();
@@ -89,8 +89,12 @@ pub fn networkd_wait_online_timeout() -> Result<Option<Duration>> {
         bail!("ExecStart entry missing");
     };
 
+    let expected_timeout = format!(
+        "--timeout=${{OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS:-{}}}",
+        DEFAULT_WAIT_ONLINE_TIMEOUT.as_secs()
+    );
     ensure!(
-        exec_start_entry.contains("--timeout=${OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS:-300}"),
+        exec_start_entry.contains(&expected_timeout),
         "unexpected timeout config in ExecStart: {exec_start_entry}"
     );
 

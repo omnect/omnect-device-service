@@ -548,8 +548,6 @@ Direct Method Name: `set_wait_online_timeout`
 Payload:\
 The timeout is defined in seconds. A "timeout_secs" value of 0 means no timeout. An empty payload also means no timeout to be set at all.
 
-The timeout is also the limit for the offline warning in the journal: omnect-device-service logs a warning when the iothub connection is lost for that long. A process started early in the boot warns at half of it after boot instead. A new timeout applies from the next lost connection. With no timeout, there is no warning.
-
 ```json
 {
   "timeout_secs": <secs>
@@ -582,6 +580,14 @@ In all other cases there will be an error status:
   "payload": {}
 }
 ```
+
+The timeout is also the limit for the offline warning in the journal. omnect-device-service logs a warning once per outage:
+
+- A process started in the first half of the timeout after boot warns at half of the timeout after boot, if it has not connected by then.
+- A process started later warns when it has not connected for the whole timeout since its start.
+- After a lost connection, it warns when the connection is lost for the whole timeout.
+
+A new timeout applies from the next lost connection. With no timeout, there is no warning.
 
 ### Modem Info
 

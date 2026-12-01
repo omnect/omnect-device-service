@@ -149,11 +149,13 @@ impl Twin {
             offline: offline::OfflineTracker::new(
                 time::Instant::now(),
                 offline::read_offline_limit(),
-                // uptime 0 gives the earlier deadline, so the warning still comes before a wait-online reboot
-                time::Duration::from_secs(sysinfo::System::uptime().unwrap_or_else(|e| {
-                    warn!("cannot read the uptime, assume a fresh boot: {e}");
-                    0
-                })),
+                sysinfo::System::uptime()
+                    .map(time::Duration::from_secs)
+                    // uptime 0 picks the boot deadline, which is never later than the process-start one
+                    .unwrap_or_else(|e| {
+                        warn!("cannot read the uptime, assume a fresh boot: {e}");
+                        time::Duration::ZERO
+                    }),
             ),
             cancel,
             fs_watcher_handle,

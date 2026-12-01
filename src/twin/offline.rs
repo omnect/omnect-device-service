@@ -6,6 +6,12 @@ use std::time::{Duration, Instant};
 // systemd-networkd-wait-online reboots a device that is not online when its
 // timeout ends at boot, so the boot warning must come before that.
 const BOOT_WARNING_DIVISOR: u32 = 2;
+// a longer limit has no deadline: tokio overflows on an instant close to the largest one
+const MAX_LIMIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
+fn bounded(limit: Option<Duration>) -> Option<Duration> {
+    limit.filter(|limit| *limit <= MAX_LIMIT)
+}
 
 pub fn read_offline_limit() -> Option<Duration> {
     offline_limit(networkd_wait_online_timeout())
@@ -39,6 +45,7 @@ impl OfflineTracker {
     /// A process started before the boot warning waits for it; a later one
     /// waits `limit` from its start.
     pub fn new(now: Instant, limit: Option<Duration>, uptime: Duration) -> Self {
+        let limit = bounded(limit);
         let deadline = limit.and_then(|limit| {
             let (delay, since) = match (limit / BOOT_WARNING_DIVISOR).checked_sub(uptime) {
                 Some(delay) if !delay.is_zero() => (delay, Since::Boot),
@@ -58,7 +65,7 @@ impl OfflineTracker {
     }
 
     pub fn set_limit(&mut self, limit: Option<Duration>) {
-        self.limit = limit;
+        self.limit = bounded(limit);
     }
 
     pub fn connected(&mut self) {
@@ -85,15 +92,15 @@ impl OfflineTracker {
             .unwrap_or_default();
         Some(match since {
             Since::Boot => format!(
-                "boot: failed to connect to iothub within {} s after boot{reason}",
-                (limit / BOOT_WARNING_DIVISOR).as_secs()
+                "No connection to iothub within {} s after boot{reason}",
+                limit.as_secs().div_ceil(BOOT_WARNING_DIVISOR.into())
             ),
             Since::ProcessStart => format!(
-                "runtime: failed to connect to iothub for {} s since this process started{reason}",
+                "No connection to iothub for {} s since this process started{reason}",
                 limit.as_secs()
             ),
             Since::ConnectionLost => format!(
-                "runtime: failed to connect to iothub for {} s since the connection was lost{reason}",
+                "No connection to iothub for {} s since the connection was lost{reason}",
                 limit.as_secs()
             ),
         })
@@ -157,12 +164,42 @@ mod tests {
     #[test]
     fn huge_limit_has_no_deadline() {
         let start = Instant::now();
-        let huge = Some(Duration::from_secs(u64::MAX));
-        let mut t = OfflineTracker::new(start, huge, EARLY);
-        assert_eq!(t.deadline(), None);
+        for huge in [
+            MAX_LIMIT + Duration::from_secs(1),
+            Duration::from_secs(u64::MAX),
+        ] {
+            let mut t = OfflineTracker::new(start, Some(huge), EARLY);
+            assert_eq!(t.deadline(), None);
+            t.connected();
+            t.disconnected(start, NoNetwork, true);
+            assert_eq!(t.deadline(), None);
+
+            t.connected();
+            t.set_limit(Some(T));
+            t.set_limit(Some(huge));
+            t.disconnected(start, NoNetwork, true);
+            assert_eq!(t.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn max_limit_has_a_deadline() {
+        let start = Instant::now();
+        let mut t = OfflineTracker::new(start, Some(MAX_LIMIT), MAX_LIMIT);
+        assert_eq!(t.deadline(), Some(start + MAX_LIMIT));
         t.connected();
         t.disconnected(start, NoNetwork, true);
-        assert_eq!(t.deadline(), None);
+        assert_eq!(t.deadline(), Some(start + MAX_LIMIT));
+    }
+
+    #[test]
+    fn boot_warning_rounds_half_the_limit_up() {
+        let start = Instant::now();
+        let mut t = OfflineTracker::new(start, Some(Duration::from_secs(1)), Duration::ZERO);
+        assert_eq!(
+            t.expired(start + Duration::from_secs(1)).as_deref(),
+            Some("No connection to iothub within 1 s after boot")
+        );
     }
 
     #[test]
@@ -174,9 +211,7 @@ mod tests {
         assert_eq!(t.expired(at - EARLY), None);
         assert_eq!(
             t.expired(at).as_deref(),
-            Some(
-                "boot: failed to connect to iothub within 150 s after boot (last reason: NoNetwork)"
-            )
+            Some("No connection to iothub within 150 s after boot (last reason: NoNetwork)")
         );
         t.disconnected(at, NoNetwork, false);
         assert_eq!(t.deadline(), None);
@@ -197,7 +232,7 @@ mod tests {
         let mut t = OfflineTracker::new(start, Some(T), LATE);
         assert_eq!(
             t.expired(start + T).as_deref(),
-            Some("runtime: failed to connect to iothub for 300 s since this process started")
+            Some("No connection to iothub for 300 s since this process started")
         );
     }
 
@@ -213,7 +248,7 @@ mod tests {
         assert_eq!(
             t.expired(lost + T).as_deref(),
             Some(
-                "runtime: failed to connect to iothub for 300 s since the connection was lost (last reason: NoNetwork)"
+                "No connection to iothub for 300 s since the connection was lost (last reason: NoNetwork)"
             )
         );
         t.disconnected(lost + T * 2, NoNetwork, false);
@@ -251,7 +286,7 @@ mod tests {
         assert_eq!(
             t.expired(start + T).as_deref(),
             Some(
-                "runtime: failed to connect to iothub for 300 s since the connection was lost (last reason: NoNetwork)"
+                "No connection to iothub for 300 s since the connection was lost (last reason: NoNetwork)"
             )
         );
     }
