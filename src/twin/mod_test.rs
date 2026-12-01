@@ -1084,6 +1084,211 @@ pub mod mod_test {
         );
     }
 
+    // a fixed limit: Twin::new takes the wait-online timeout and the uptime of the host
+    const OFFLINE_LIMIT: Duration = Duration::from_secs(300);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connection_status_drives_offline_deadline_test() {
+        let test_files = vec![
+            "testfiles/positive/os-release",
+            "testfiles/positive/consent_conf.json",
+            "testfiles/positive/request_consent.json",
+            "testfiles/positive/history_consent.json",
+        ];
+
+        let expect = |mock: &mut MockMyIotHub| {
+            mock.expect_twin_report().returning(|_| Ok(()));
+        };
+
+        let test = |test_attr: &mut TestConfig| {
+            test_attr.twin.offline = offline::OfflineTracker::new(
+                std::time::Instant::now(),
+                Some(OFFLINE_LIMIT),
+                OFFLINE_LIMIT,
+            );
+
+            block_on(
+                test_attr
+                    .twin
+                    .handle_connection_status(AuthenticationStatus::Authenticated),
+            )
+            .expect("handle Authenticated");
+            assert!(
+                test_attr.twin.offline.deadline().is_none(),
+                "Authenticated must stop the offline deadline"
+            );
+
+            let lost =
+                AuthenticationStatus::Unauthenticated(UnauthenticatedReason::CommunicationError);
+            block_on(test_attr.twin.handle_connection_status(lost))
+                .expect("handle Unauthenticated");
+            assert!(
+                test_attr.twin.offline.deadline().is_some(),
+                "a lost connection must start the offline deadline"
+            );
+        };
+
+        TestCase::run(
+            test_files,
+            vec![],
+            vec![("SUPPRESS_FACTORY_RESET", "true")],
+            expect,
+            test,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_deadline_survives_client_reset_test() {
+        let test_files = vec![
+            "testfiles/positive/os-release",
+            "testfiles/positive/consent_conf.json",
+            "testfiles/positive/request_consent.json",
+            "testfiles/positive/history_consent.json",
+        ];
+
+        let expect = |mock: &mut MockMyIotHub| {
+            mock.expect_twin_report().returning(|_| Ok(()));
+            mock.expect_shutdown().times(1).returning(|_| ());
+        };
+
+        let test = |test_attr: &mut TestConfig| {
+            let ctx = MockMyIotHub::builder_context();
+            ctx.expect().times(1).returning(MyIotHubBuilder::default);
+            let (_senders, mut observers) = ClientObservers::channels();
+            let twin = &mut test_attr.twin;
+            twin.offline = offline::OfflineTracker::new(
+                std::time::Instant::now(),
+                Some(OFFLINE_LIMIT),
+                OFFLINE_LIMIT,
+            );
+
+            block_on(twin.handle_connection_status(AuthenticationStatus::Authenticated))
+                .expect("handle Authenticated");
+            let restart = block_on(twin.handle_connection_status(
+                AuthenticationStatus::Unauthenticated(UnauthenticatedReason::BadCredential),
+            ))
+            .expect("handle BadCredential");
+            assert!(restart, "BadCredential must reset the client");
+            let deadline = twin.offline.deadline();
+            assert!(
+                deadline.is_some(),
+                "a lost connection must start the offline deadline"
+            );
+
+            let _builder = block_on(twin.reset_client_with_delay(&mut observers, None));
+            block_on(
+                twin.handle_connection_status(AuthenticationStatus::Unauthenticated(
+                    UnauthenticatedReason::NoNetwork,
+                )),
+            )
+            .expect("handle Unauthenticated of the new client");
+            assert_eq!(
+                twin.offline.deadline(),
+                deadline,
+                "a client reset must keep the deadline of the running outage"
+            );
+
+            let deadline = deadline.expect("deadline");
+            assert!(
+                twin.offline.expired(deadline).is_some(),
+                "a passed deadline must warn"
+            );
+            assert!(
+                twin.offline.deadline().is_none(),
+                "the deadline must warn only once per outage"
+            );
+
+            let mut client = MockMyIotHub::default();
+            client.expect_twin_report().returning(|_| Ok(()));
+            twin.client = Some(client);
+        };
+
+        TestCase::run(
+            test_files,
+            vec![],
+            vec![("SUPPRESS_FACTORY_RESET", "true")],
+            expect,
+            test,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_wait_online_timeout_changes_offline_limit_test() {
+        let test_files = vec![
+            "testfiles/positive/os-release",
+            "testfiles/positive/consent_conf.json",
+            "testfiles/positive/request_consent.json",
+            "testfiles/positive/history_consent.json",
+        ];
+
+        let expect = |mock: &mut MockMyIotHub| {
+            mock.expect_twin_report().returning(|_| Ok(()));
+        };
+
+        let test = |test_attr: &mut TestConfig| {
+            // the service file must name the env file, else the timeout is not read from it
+            let env_file = test_attr.dir.join("systemd-networkd-wait-online.env");
+            let service_file = test_attr.dir.join("systemd-networkd-wait-online.service");
+            let service = std::fs::read_to_string(&service_file)
+                .expect("read service file")
+                .replace(
+                    "/etc/omnect/systemd-networkd-wait-online.env",
+                    &env_file.to_string_lossy(),
+                );
+            std::fs::write(&service_file, service).expect("write service file");
+            crate::common::set_env_var("ENV_FILE_PATH", &env_file);
+
+            let set_timeout = |twin: &mut Twin, secs| {
+                block_on(twin.handle_request(CommandRequest {
+                    command: Command::SetWaitOnlineTimeout(reboot::SetWaitOnlineTimeoutCommand {
+                        timeout_secs: Some(secs),
+                    }),
+                    reply: None,
+                }))
+                .expect("handle set_wait_online_timeout");
+            };
+            let lose_connection = |twin: &mut Twin| {
+                block_on(twin.handle_connection_status(AuthenticationStatus::Authenticated))
+                    .expect("handle Authenticated");
+                block_on(
+                    twin.handle_connection_status(AuthenticationStatus::Unauthenticated(
+                        UnauthenticatedReason::NoNetwork,
+                    )),
+                )
+                .expect("handle Unauthenticated");
+            };
+
+            const NEW_LIMIT_SECS: u64 = 600;
+            let new_limit = Duration::from_secs(NEW_LIMIT_SECS);
+            set_timeout(&mut test_attr.twin, NEW_LIMIT_SECS);
+            let before = std::time::Instant::now();
+            lose_connection(&mut test_attr.twin);
+            let after = std::time::Instant::now();
+            let deadline = test_attr.twin.offline.deadline().expect("deadline");
+            assert!(
+                before + new_limit <= deadline && deadline <= after + new_limit,
+                "a new timeout must be the limit of the next outage"
+            );
+
+            set_timeout(&mut test_attr.twin, 0);
+            lose_connection(&mut test_attr.twin);
+            assert!(
+                test_attr.twin.offline.deadline().is_none(),
+                "timeout 0 must stop the offline warning"
+            );
+
+            crate::common::remove_env_var("ENV_FILE_PATH");
+        };
+
+        TestCase::run(
+            test_files,
+            vec![],
+            vec![("SUPPRESS_FACTORY_RESET", "true")],
+            expect,
+            test,
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn only_bad_credential_restarts_client_test() {
         let test_files = vec!["testfiles/positive/os-release"];
