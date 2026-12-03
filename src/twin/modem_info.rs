@@ -51,7 +51,6 @@ mod inner {
 
     impl ModemInfo {
         const MODEMMANAGER_BUS: &'static str = "org.freedesktop.ModemManager1";
-        const MODEMMANAGER_3GPP_BUS: &'static str = "org.freedesktop.ModemManager1.Modem3gpp";
         const MODEMMANAGER_PATH: &'static str = "/org/freedesktop/ModemManager1";
 
         async fn connection(&self) -> Result<&Connection> {
@@ -259,23 +258,18 @@ mod inner {
             let bearers = self.bearer_properties(&modem).await?;
             let sims = self.sims_properties(&modem).await?;
 
-            let connection = self.connection().await?;
-            let dbus = DBusProxy::new(connection).await?;
-            let imei = if dbus
-                .list_names()
-                .await?
-                .into_iter()
-                .any(|elem| elem.as_str() == Self::MODEMMANAGER_3GPP_BUS)
-            {
-                let modem_3gpp = self.modem_3gpp_proxy(modem_path).await;
-
-                if let Ok(modem_3gpp) = modem_3gpp {
-                    Some(modem_3gpp.imei().await?)
-                } else {
+            // a modem without the Modem3gpp interface (e.g. CDMA only) has no IMEI
+            let imei = match self.modem_3gpp_proxy(modem_path).await {
+                Ok(modem_3gpp) => modem_3gpp
+                    .imei()
+                    .await
+                    .inspect_err(|err| debug!("cannot read imei: {err}"))
+                    .ok()
+                    .filter(|imei| !imei.is_empty()),
+                Err(err) => {
+                    debug!("cannot read imei: {err}");
                     None
                 }
-            } else {
-                None
             };
 
             Ok(ModemReport {
