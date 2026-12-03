@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use freedesktop_entry_parser::parse_entry;
-use regex_lite::RegexBuilder;
+use log::warn;
 use std::{env, time::Duration};
 
 pub const DEFAULT_WAIT_ONLINE_TIMEOUT: Duration = Duration::from_secs(300);
+const WAIT_ONLINE_TIMEOUT_KEY: &str = "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS";
 
 macro_rules! service_file_path {
     () => {
@@ -107,66 +108,88 @@ pub fn networkd_wait_online_timeout() -> Result<Option<Duration>> {
         "unexpected path in EnvironmentFile: {env_file_entry}"
     );
 
-    let default_result = Ok(Some(DEFAULT_WAIT_ONLINE_TIMEOUT));
-
     let Ok(env) = std::fs::read_to_string(env_file_path) else {
-        return default_result;
+        return Ok(Some(DEFAULT_WAIT_ONLINE_TIMEOUT));
     };
 
-    let re = RegexBuilder::new(r#"^OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS="(.*)""#)
-        .multi_line(true)
-        .build()
-        .context("cannot build regex to get OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS")?;
-
-    let Some(caps) = re.captures(&env) else {
-        return default_result;
-    };
-
-    let (_, [secs]) = caps.extract();
-
-    let timeout = secs
-        .parse::<u64>()
-        .context("cannot parse OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS")?;
-
-    if 0 < timeout {
-        return Ok(Some(Duration::from_secs(timeout)));
-    }
-
-    Ok(None)
+    Ok(parse_wait_online_timeout(&env))
 }
 
 pub fn set_networkd_wait_online_timeout(timeout: Option<Duration>) -> Result<()> {
-    let timeout = match timeout {
-        Some(t) if t == Duration::from_secs(0) => None,
-        _ => timeout,
+    let env_file_path = &env_file_path!();
+    let secs = timeout.unwrap_or_default().as_secs();
+    let env = match std::fs::read_to_string(env_file_path) {
+        Ok(env) => Some(env),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("cannot read env file"),
     };
 
-    if timeout != networkd_wait_online_timeout()? {
-        let env_file_path = &env_file_path!();
-        let timeout = timeout.unwrap_or_default().as_secs().to_string();
-        let timeout = format!("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"{timeout}\"");
+    std::fs::write(env_file_path, set_wait_online_timeout(env.as_deref(), secs))
+        .context("cannot write env file")
+}
 
-        let env = if let Ok(env) = std::fs::read_to_string(env_file_path) {
-            let re = RegexBuilder::new(r#"^OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=".*""#)
-                .multi_line(true)
-                .build()
-                .context("cannot build regex to set OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS")?;
-            let result = re.replace(env.as_str(), &timeout);
+// systemd ends a line at \n or \r
+fn env_lines(env: &str) -> impl DoubleEndedIterator<Item = &str> {
+    env.lines().flat_map(|line| line.split('\r'))
+}
 
-            // append since nothing captured and replaced
-            if env.as_str() == result {
-                format!("{env}\n{timeout}")
-            } else {
-                result.into_owned()
-            }
-        } else {
-            // file didn't exist
-            timeout
-        };
+fn wait_online_timeout_value(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix(WAIT_ONLINE_TIMEOUT_KEY)?
+        .trim_start()
+        .strip_prefix('=')
+        .map(str::trim)
+}
 
-        std::fs::write(env_file_path, env).context("cannot write env file")?;
+fn parse_wait_online_timeout(env: &str) -> Option<Duration> {
+    let default = Some(DEFAULT_WAIT_ONLINE_TIMEOUT);
+
+    // systemd uses the last assignment
+    let Some(value) = env_lines(env).rev().find_map(wait_online_timeout_value) else {
+        return default;
+    };
+
+    // unquoted, in double or in single quotes, as systemd EnvironmentFile= accepts it
+    let secs = ['"', '\'']
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(value);
+
+    // the unit uses the default for an empty value: ${OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS:-300}
+    if secs.is_empty() {
+        return default;
     }
-    Ok(())
+
+    match secs.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => {
+            warn!("invalid {WAIT_ONLINE_TIMEOUT_KEY} value {value}, use default");
+            default
+        }
+    }
+}
+
+fn set_wait_online_timeout(env: Option<&str>, secs: u64) -> String {
+    let assignment = format!("{WAIT_ONLINE_TIMEOUT_KEY}=\"{secs}\"");
+    let mut assigned = false;
+
+    let mut lines = env_lines(env.unwrap_or_default().trim_end_matches(['\n', '\r']))
+        .map(|line| {
+            if wait_online_timeout_value(line).is_some() {
+                assigned = true;
+                assignment.as_str()
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>();
+
+    if !assigned {
+        lines.push(&assignment);
+    }
+
+    lines.join("\n") + "\n"
 }
 
 #[cfg(test)]
@@ -232,11 +255,9 @@ mod tests {
             "ENV_FILE_PATH",
             "testfiles/negative/systemd-networkd-wait-online-invalid-timeout.env",
         );
-        assert!(
-            networkd_wait_online_timeout()
-                .unwrap_err()
-                .to_string()
-                .starts_with("cannot parse OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS")
+        assert_eq!(
+            networkd_wait_online_timeout().unwrap(),
+            Some(DEFAULT_WAIT_ONLINE_TIMEOUT)
         );
 
         crate::common::remove_env_var("WAIT_ONLINE_SERVICE_FILE_PATH");
@@ -304,22 +325,129 @@ mod tests {
         assert!(set_networkd_wait_online_timeout(Some(Duration::from_secs(100))).is_ok());
         assert_eq!(
             fs::read_to_string("/tmp/systemd-networkd-wait-online1.env").unwrap(),
-            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"100\""
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"100\"\n"
         );
         assert!(set_networkd_wait_online_timeout(None).is_ok());
         assert_eq!(
             fs::read_to_string("/tmp/systemd-networkd-wait-online1.env").unwrap(),
-            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"0\""
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"0\"\n"
         );
 
         std::fs::write("/tmp/systemd-networkd-wait-online1.env", "env=1").unwrap();
         assert!(set_networkd_wait_online_timeout(None).is_ok());
         assert_eq!(
             fs::read_to_string("/tmp/systemd-networkd-wait-online1.env").unwrap(),
-            "env=1\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"0\""
+            "env=1\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"0\"\n"
+        );
+
+        std::fs::write(
+            "/tmp/systemd-networkd-wait-online1.env",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=abc",
+        )
+        .unwrap();
+        assert!(set_networkd_wait_online_timeout(Some(Duration::from_secs(5))).is_ok());
+        assert_eq!(
+            fs::read_to_string("/tmp/systemd-networkd-wait-online1.env").unwrap(),
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"5\"\n"
         );
 
         crate::common::remove_env_var("WAIT_ONLINE_SERVICE_FILE_PATH");
         crate::common::remove_env_var("ENV_FILE_PATH");
+    }
+
+    #[test]
+    fn parse_wait_online_timeout_forms() {
+        let cases = [
+            ("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"120\"", Some(120)),
+            ("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=120", Some(120)),
+            ("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS='120'", Some(120)),
+            ("  OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS = 120  ", Some(120)),
+            (
+                "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"120\"\r\nB=1\r\n",
+                Some(120),
+            ),
+            (
+                "A=\"foo\"\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=120\nB=1",
+                Some(120),
+            ),
+            ("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=0", None),
+            ("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS='0'", None),
+            (
+                "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=10\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS='20'",
+                Some(20),
+            ),
+            // the last assignment counts even if it is invalid
+            (
+                "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=10\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=5min",
+                Some(DEFAULT_WAIT_ONLINE_TIMEOUT.as_secs()),
+            ),
+        ];
+        for (env, secs) in cases {
+            assert_eq!(
+                parse_wait_online_timeout(env),
+                secs.map(Duration::from_secs),
+                "{env}"
+            );
+        }
+
+        for env in [
+            "",
+            "A=1",
+            "#OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=120",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS_OLD=120",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"\"",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=''",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"5min\"",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=5min",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=-5",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"120'",
+        ] {
+            assert_eq!(
+                parse_wait_online_timeout(env),
+                Some(DEFAULT_WAIT_ONLINE_TIMEOUT),
+                "{env}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_wait_online_timeout_forms() {
+        let line = "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"30\"";
+        assert_eq!(set_wait_online_timeout(None, 30), format!("{line}\n"));
+        for env in [
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"120\"",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=120\n",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS='120'\r\n",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=5min",
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=",
+        ] {
+            assert_eq!(
+                set_wait_online_timeout(Some(env), 30),
+                format!("{line}\n"),
+                "{env}"
+            );
+        }
+        assert_eq!(
+            set_wait_online_timeout(
+                Some(
+                    "A=1\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=10\nB=2\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"20\r"
+                ),
+                30
+            ),
+            format!("A=1\n{line}\nB=2\n{line}\n")
+        );
+        assert_eq!(
+            set_wait_online_timeout(Some("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=10\rB=2\n"), 30),
+            format!("{line}\nB=2\n")
+        );
+        assert_eq!(
+            set_wait_online_timeout(Some("A=1\n"), 30),
+            format!("A=1\n{line}\n")
+        );
+        assert_eq!(
+            set_wait_online_timeout(Some("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS_OLD=1"), 30),
+            format!("OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS_OLD=1\n{line}\n")
+        );
     }
 }
