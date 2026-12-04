@@ -121,6 +121,11 @@ pub fn set_networkd_wait_online_timeout(timeout: Option<Duration>) -> Result<()>
     let env = match std::fs::read_to_string(env_file_path) {
         Ok(env) => Some(env),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // keeps the direct method usable; systemd skips the whole file if an assignment has invalid UTF-8
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            warn!("{env_file_path} has invalid UTF-8, write a new file");
+            None
+        }
         Err(e) => return Err(e).context("cannot read env file"),
     };
 
@@ -343,6 +348,17 @@ mod tests {
         std::fs::write(
             "/tmp/systemd-networkd-wait-online1.env",
             "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=abc",
+        )
+        .unwrap();
+        assert!(set_networkd_wait_online_timeout(Some(Duration::from_secs(5))).is_ok());
+        assert_eq!(
+            fs::read_to_string("/tmp/systemd-networkd-wait-online1.env").unwrap(),
+            "OMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"5\"\n"
+        );
+
+        std::fs::write(
+            "/tmp/systemd-networkd-wait-online1.env",
+            b"A=caf\xe9\nOMNECT_WAIT_ONLINE_TIMEOUT_IN_SECS=\"60\"\n",
         )
         .unwrap();
         assert!(set_networkd_wait_online_timeout(Some(Duration::from_secs(5))).is_ok());
