@@ -32,24 +32,32 @@ coredump_skipped=
 #   only the lookup for the entries is quiet: without -q journalctl writes
 #   "-- No entries --" where the entries are read, and with it it drops the
 #   warnings about journal files the caller may not read
+#
+# NOTE:
+#   -b matches the entries, not the files: journalctl opens every journal
+#   file and reports a damaged one on each query. journald renames a file it
+#   finds unclean when it starts to *.journal~, so a damaged one is left by a
+#   power cut in an earlier boot, and its diagnostics are not rated
 function find_coredumps() {
-    local jargs rc=0
+    local jargs diagnostics rc=0
 
     # -b selects this boot, which is what the rating is about
     jargs=(-b "MESSAGE_ID=${COREDUMP_MESSAGE_ID}" + "MESSAGE_ID=${BACKTRACE_MESSAGE_ID}")
 
     coredumps=$(journalctl -q "${jargs[@]}" 2>/dev/null) || rc=$?
-    coredump_skipped=$(journalctl "${jargs[@]}" 2>&1 1>/dev/null)
+    diagnostics=$(journalctl "${jargs[@]}" 2>&1 1>/dev/null)
     coredump_errors=
+    coredump_skipped=
 
     # a skipped journal file leaves a blind spot, but the other files were
     # searched, so it is kept apart from a lookup that yielded nothing
     if [ "${rc}" -ne 0 ]; then
-        coredump_errors="${coredump_skipped:-the journal could not be read}"
-        coredump_skipped=
+        coredump_errors="${diagnostics:-the journal could not be read}"
         coredumps=
         return 1
     fi
+
+    coredump_skipped=$(grep -v -F '.journal~' <<<"${diagnostics}")
 
     return 0
 }

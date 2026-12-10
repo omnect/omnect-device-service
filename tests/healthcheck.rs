@@ -991,6 +991,53 @@ fn a_skipped_journal_file_is_still_reported() {
     );
 }
 
+// journald renames a journal file it finds unclean when it starts, which a
+// power cut leaves behind; journalctl reports it on every query until vacuum
+const EARLIER_BOOT_JOURNAL: &str = "Journal file \
+                                    /var/log/journal/0/system@0000000000000001-0000000000000002.journal~ \
+                                    is truncated, ignoring file.";
+
+#[test]
+fn a_damaged_journal_file_of_an_earlier_boot_is_not_rated_yellow() {
+    let sandbox = Sandbox::new(COREDUMPS_CONFIG);
+    sandbox.stub(
+        "journalctl",
+        &format!("echo '{EARLIER_BOOT_JOURNAL}' >&2\n"),
+    );
+
+    let report = sandbox.run_script("omnect_health_check.sh", &["check"]);
+
+    assert_eq!(
+        report.rating, RATING_GREEN,
+        "a file left by a power cut in an earlier boot is no blind spot in \
+         this boot:\n{}{}",
+        report.stdout, report.stderr
+    );
+}
+
+#[test]
+fn a_damaged_journal_file_of_an_earlier_boot_does_not_hide_another_skip() {
+    let sandbox = Sandbox::new(COREDUMPS_CONFIG);
+    sandbox.stub(
+        "journalctl",
+        &format!("echo '{EARLIER_BOOT_JOURNAL}' >&2\necho '{SKIPPED_JOURNAL}' >&2\n"),
+    );
+
+    let report = sandbox.run_script("omnect_health_check.sh", &["get-infos"]);
+
+    assert_eq!(
+        report.rating, RATING_YELLOW,
+        "a skipped file that may hold this boot is still a blind spot:\n{}{}",
+        report.stdout, report.stderr
+    );
+    assert!(
+        report.stdout.contains(SKIPPED_JOURNAL),
+        "get-infos must say which part of the journal could not be searched:\n{}{}",
+        report.stdout,
+        report.stderr
+    );
+}
+
 // journalctl(1) on -q: "Suppresses all informational messages ... any warning
 // messages regarding inaccessible system journals when run as a normal user."
 const INACCESSIBLE_JOURNAL: &str =
