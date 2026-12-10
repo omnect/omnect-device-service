@@ -35,9 +35,9 @@ coredump_skipped=
 #
 # NOTE:
 #   -b matches the entries, not the files: journalctl opens every journal
-#   file and reports a damaged one on each query. journald renames a file it
-#   finds unclean when it starts to *.journal~, so a damaged one is left by a
-#   power cut in an earlier boot, and its diagnostics are not rated
+#   file and reports a damaged one on each query. When journald starts, it
+#   renames a file it finds unclean to *.journal~, so a damaged one normally
+#   comes from a power cut in an earlier boot, and its diagnostics are left out
 function find_coredumps() {
     local jargs diagnostics rc=0
 

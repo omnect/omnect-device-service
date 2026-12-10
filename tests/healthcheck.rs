@@ -991,8 +991,8 @@ fn a_skipped_journal_file_is_still_reported() {
     );
 }
 
-// journald renames a journal file it finds unclean when it starts, which a
-// power cut leaves behind; journalctl reports it on every query until vacuum
+// when journald starts, it renames a journal file it finds unclean, e.g. after
+// a power cut; journalctl reports a damaged one on every query until vacuum
 const EARLIER_BOOT_JOURNAL: &str = "Journal file \
                                     /var/log/journal/0/system@0000000000000001-0000000000000002.journal~ \
                                     is truncated, ignoring file.";
@@ -1033,6 +1033,12 @@ fn a_damaged_journal_file_of_an_earlier_boot_does_not_hide_another_skip() {
     assert!(
         report.stdout.contains(SKIPPED_JOURNAL),
         "get-infos must say which part of the journal could not be searched:\n{}{}",
+        report.stdout,
+        report.stderr
+    );
+    assert!(
+        !report.stdout.contains(EARLIER_BOOT_JOURNAL),
+        "get-infos must leave out what the rating leaves out:\n{}{}",
         report.stdout,
         report.stderr
     );
